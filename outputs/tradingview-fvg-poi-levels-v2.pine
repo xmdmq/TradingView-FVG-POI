@@ -1,0 +1,217 @@
+//@version=6
+indicator("FVG, POI и ключевые точки", shorttitle="FVG POI v2", overlay=true, max_boxes_count=80, max_labels_count=8, max_bars_back=128)
+
+const string PERFORMANCE = "График и производительность"
+const string FVG = "Имбалансы (FVG)"
+const string POI = "Зоны интереса (POI)"
+const string LEVELS = "Ключевые точки"
+
+int historyBars = input.int(350, "Глубина истории зон (баров)", minval=50, maxval=2000, group=PERFORMANCE)
+int projection = input.int(12, "Запас справа для зон (баров)", minval=1, maxval=100, group=PERFORMANCE)
+int atrLength = input.int(14, "Период ATR для фильтров", minval=2, maxval=100, group=PERFORMANCE)
+
+bool showFvg = input.bool(true, "Показывать FVG", group=FVG)
+int maxFvg = input.int(8, "Лимит активных FVG", minval=1, maxval=40, group=FVG)
+float minGapAtr = input.float(0.10, "Мин. ширина разрыва (ATR)", minval=0.0, step=0.05, group=FVG)
+float impulseAtr = input.float(0.25, "Мин. тело средней свечи (ATR)", minval=0.0, step=0.05, group=FVG, tooltip="Если фильтр включён, средняя свеча должна совпадать с направлением FVG. Ноль отключает фильтр.")
+int fvgFill = input.int(100, "Удалять при заполнении (%)", options=[0, 50, 100], group=FVG, tooltip="0 — первое касание границы.")
+bool shrinkFvg = input.bool(true, "Оставлять только незаполненную часть", group=FVG)
+bool labelFvg = input.bool(true, "Показывать подпись FVG", group=FVG)
+color fvgBuy = input.color(#36B8D2, "Бычий", inline="fvgColors", group=FVG)
+color fvgSell = input.color(#FC9D43, "Медвежий", inline="fvgColors", group=FVG)
+int fvgTransparency = input.int(88, "Прозрачность заливки", minval=0, maxval=100, group=FVG)
+
+bool showPoi = input.bool(true, "Показывать POI", group=POI)
+int maxPoi = input.int(6, "Лимит активных POI", minval=1, maxval=40, group=POI)
+int pivotBars = input.int(3, "Баров слева и справа от разворота", minval=1, maxval=20, group=POI)
+float minWickAtr = input.float(0.10, "Мин. размер зоны (ATR)", minval=0.0, step=0.05, group=POI)
+bool hideTested = input.bool(false, "Скрывать протестированные зоны", group=POI)
+string invalidation = input.string("Закрытие", "Пробой дальней границы", options=["Закрытие", "Фитиль"], group=POI)
+color freshBuy = input.color(#32EB91, "Buy", inline="fresh", group=POI)
+color freshSell = input.color(#FF5369, "Sell", inline="fresh", group=POI)
+int freshTransparency = input.int(82, "Свежие · прозрачность", inline="fresh", minval=0, maxval=100, group=POI)
+color testedBuy = input.color(#438051, "Buy", inline="tested", group=POI)
+color testedSell = input.color(#A24B51, "Sell", inline="tested", group=POI)
+int testedTransparency = input.int(91, "Тест · прозрачность", inline="tested", minval=0, maxval=100, group=POI)
+
+bool showDay = input.bool(true, "Прошлый день (PDH / PDL)", group=LEVELS)
+bool showWeek = input.bool(true, "Прошлая неделя (PWH / PWL)", group=LEVELS)
+int dotOffset = input.int(3, "Отступ точек справа (баров)", minval=1, maxval=30, group=LEVELS)
+int weekOffset = input.int(2, "Сдвиг недельных точек (баров)", minval=0, maxval=20, group=LEVELS, tooltip="Разносит дневные и недельные точки по горизонтали, если цены совпадают.")
+string dotSizeInput = input.string("Маленький", "Размер точки", options=["Мини", "Маленький", "Средний"], group=LEVELS)
+color levelBuy = input.color(#31DC78, "Buy · минимумы", inline="levelColors", group=LEVELS)
+color levelSell = input.color(#FF5265, "Sell · максимумы", inline="levelColors", group=LEVELS)
+
+type Gap
+    box drawing
+    float nearEdge
+    float farEdge
+    float unfilledEdge
+    bool bullish
+
+type Poi
+    box drawing
+    float nearEdge
+    float farEdge
+    bool bullish
+    bool departed
+    bool tested
+
+var array<Gap> gaps = array.new<Gap>()
+var array<Poi> pois = array.new<Poi>()
+
+addGap(float top, float bottom, bool bullish) =>
+    if array.size(gaps) >= maxFvg
+        Gap oldest = array.shift(gaps)
+        box.delete(oldest.drawing)
+    color tint = bullish ? fvgBuy : fvgSell
+    string caption = labelFvg ? (bullish ? "FVG +" : "FVG −") : ""
+    box drawing = box.new(left=bar_index - 2, top=top, right=bar_index + projection, bottom=bottom, bgcolor=color.new(tint, fvgTransparency), border_color=color.new(tint, 35), text=caption, text_color=tint, text_size=size.tiny, text_halign=text.align_right, text_valign=text.align_center)
+    float nearEdge = bullish ? top : bottom
+    float farEdge = bullish ? bottom : top
+    array.push(gaps, Gap.new(drawing, nearEdge, farEdge, nearEdge, bullish))
+
+updateGaps() =>
+    int i = array.size(gaps) - 1
+    while i >= 0
+        Gap zone = array.get(gaps, i)
+        float threshold = zone.nearEdge + (zone.farEdge - zone.nearEdge) * (fvgFill / 100.0)
+        float wick = zone.bullish ? low : high
+        bool filled = zone.bullish ? wick <= threshold : wick >= threshold
+        bool expired = bar_index - box.get_left(zone.drawing) - 2 >= historyBars
+        if filled or expired
+            box.delete(zone.drawing)
+            array.remove(gaps, i)
+        else if shrinkFvg
+            if zone.bullish and wick < zone.unfilledEdge
+                zone.unfilledEdge := wick
+                box.set_top(zone.drawing, wick)
+            if not zone.bullish and wick > zone.unfilledEdge
+                zone.unfilledEdge := wick
+                box.set_bottom(zone.drawing, wick)
+        i -= 1
+
+poiColor(bool bullish, bool tested) =>
+    if bullish
+        tested ? testedBuy : freshBuy
+    else
+        tested ? testedSell : freshSell
+
+poiTouch(float nearEdge, float farEdge, bool bullish, float candleLow, float candleHigh) =>
+    float bottom = bullish ? farEdge : nearEdge
+    float top = bullish ? nearEdge : farEdge
+    candleLow <= top and candleHigh >= bottom
+
+leftPoi(float nearEdge, bool bullish, float candleClose) =>
+    bullish ? candleClose > nearEdge : candleClose < nearEdge
+
+addPoi(float nearEdge, float farEdge, bool bullish) =>
+    // Check the bars since the pivot so a retest before confirmation still counts.
+    bool departed = false
+    bool tested = false
+    int barsAgo = pivotBars - 1
+    while barsAgo >= 0 and not tested
+        if departed
+            tested := poiTouch(nearEdge, farEdge, bullish, low[barsAgo], high[barsAgo])
+        else
+            departed := leftPoi(nearEdge, bullish, close[barsAgo])
+        barsAgo -= 1
+    if not (tested and hideTested)
+        if array.size(pois) >= maxPoi
+            Poi oldest = array.shift(pois)
+            box.delete(oldest.drawing)
+        color tint = poiColor(bullish, tested)
+        int transparency = tested ? testedTransparency : freshTransparency
+        float top = bullish ? nearEdge : farEdge
+        float bottom = bullish ? farEdge : nearEdge
+        box drawing = box.new(left=bar_index, top=top, right=bar_index + projection, bottom=bottom, bgcolor=color.new(tint, transparency), border_color=tint, border_style=tested ? line.style_dashed : line.style_solid)
+        array.push(pois, Poi.new(drawing, nearEdge, farEdge, bullish, departed, tested))
+
+updatePois() =>
+    int i = array.size(pois) - 1
+    while i >= 0
+        Poi zone = array.get(pois, i)
+        float breach = invalidation == "Закрытие" ? close : (zone.bullish ? low : high)
+        bool broken = zone.bullish ? breach < zone.farEdge : breach > zone.farEdge
+        bool expired = bar_index - box.get_left(zone.drawing) >= historyBars
+        bool firstTest = zone.departed and not zone.tested and poiTouch(zone.nearEdge, zone.farEdge, zone.bullish, low, high)
+        if broken or expired or (firstTest and hideTested)
+            box.delete(zone.drawing)
+            array.remove(pois, i)
+        else if firstTest
+            zone.tested := true
+            color tint = poiColor(zone.bullish, true)
+            box.set_bgcolor(zone.drawing, color.new(tint, testedTransparency))
+            box.set_border_color(zone.drawing, tint)
+            box.set_border_style(zone.drawing, line.style_dashed)
+        else if not zone.departed
+            zone.departed := leftPoi(zone.nearEdge, zone.bullish, close)
+        i -= 1
+
+float atr = (showFvg or showPoi) ? ta.atr(atrLength) : na
+float pivotLow = showPoi ? ta.pivotlow(low, pivotBars, pivotBars) : na
+float pivotHigh = showPoi ? ta.pivothigh(high, pivotBars, pivotBars) : na
+bool inWindow = bar_index > last_bar_index - historyBars
+
+if inWindow and barstate.isconfirmed
+    if showFvg
+        updateGaps()
+        float minWidth = minGapAtr == 0.0 ? 0.0 : atr * minGapAtr
+        float minBody = atr[1] * impulseAtr
+        float middleBody = close[1] - open[1]
+        if low > high[2] and low - high[2] >= minWidth and (impulseAtr == 0.0 or middleBody >= minBody)
+            addGap(low, high[2], true)
+        if high < low[2] and low[2] - high >= minWidth and (impulseAtr == 0.0 or -middleBody >= minBody)
+            addGap(low[2], high, false)
+
+    if showPoi
+        updatePois()
+        float bodyLow = math.min(open[pivotBars], close[pivotBars])
+        float bodyHigh = math.max(open[pivotBars], close[pivotBars])
+        float minWidth = minWickAtr == 0.0 ? 0.0 : atr[pivotBars] * minWickAtr
+        if not na(pivotLow) and bodyLow > pivotLow and bodyLow - pivotLow >= minWidth
+            addPoi(bodyLow, pivotLow, true)
+        if not na(pivotHigh) and pivotHigh > bodyHigh and pivotHigh - bodyHigh >= minWidth
+            addPoi(bodyHigh, pivotHigh, false)
+
+// Only the active boxes near the live edge need their right sides repositioned.
+if barstate.islastconfirmedhistory or (barstate.islast and barstate.isconfirmed)
+    for zone in gaps
+        box.set_right(zone.drawing, bar_index + projection)
+    for zone in pois
+        box.set_right(zone.drawing, bar_index + projection)
+
+bool dayAvailable = showDay and not timeframe.isticks and timeframe.in_seconds() <= timeframe.in_seconds("1D")
+bool weekAvailable = showWeek and not timeframe.isticks and timeframe.in_seconds() <= timeframe.in_seconds("1W")
+float prevDayHigh = na
+float prevDayLow = na
+float prevWeekHigh = na
+float prevWeekLow = na
+if dayAvailable
+    [dayHigh, dayLow] = request.security(syminfo.tickerid, "1D", [high[1], low[1]], lookahead=barmerge.lookahead_on, calc_bars_count=3)
+    prevDayHigh := dayHigh
+    prevDayLow := dayLow
+if weekAvailable
+    [weekHigh, weekLow] = request.security(syminfo.tickerid, "1W", [high[1], low[1]], lookahead=barmerge.lookahead_on, calc_bars_count=3)
+    prevWeekHigh := weekHigh
+    prevWeekLow := weekLow
+
+string dotSize = switch dotSizeInput
+    "Мини" => size.tiny
+    "Средний" => size.normal
+    => size.small
+
+drawLevel(float price, int offset, color tint, string title) =>
+    var label dot = label.new(x=na, y=na, style=label.style_circle, color=tint, size=dotSize)
+    float previousPrice = label.get_y(dot)
+    if na(previousPrice) or previousPrice != price
+        label.set_tooltip(dot, title + "  " + str.tostring(price, format.mintick))
+    label.set_xy(dot, bar_index + offset, price)
+
+if barstate.islastconfirmedhistory or barstate.islast
+    if not na(prevDayHigh)
+        drawLevel(prevDayHigh, dotOffset, levelSell, "PDH · максимум прошлого дня")
+        drawLevel(prevDayLow, dotOffset, levelBuy, "PDL · минимум прошлого дня")
+    if not na(prevWeekHigh)
+        drawLevel(prevWeekHigh, dotOffset + weekOffset, levelSell, "PWH · максимум прошлой недели")
+        drawLevel(prevWeekLow, dotOffset + weekOffset, levelBuy, "PWL · минимум прошлой недели")

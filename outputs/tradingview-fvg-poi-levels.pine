@@ -1,0 +1,99 @@
+//@version=6
+indicator("Имбалансы, POI и ключевые уровни", shorttitle="FVG POI HL", overlay=true, max_boxes_count=200)
+
+const string FVG_GROUP = "Имбалансы (FVG)"
+const string POI_GROUP = "Зоны спроса и предложения (POI)"
+const string LEVEL_GROUP = "Ключевые уровни"
+
+bool showFvg = input.bool(true, "Показывать FVG", group=FVG_GROUP)
+float minGapAtr = input.float(0.10, "Минимальная ширина FVG в ATR(14)", minval=0.0, step=0.05, group=FVG_GROUP)
+string fillRule = input.string("Полное заполнение", "Убирать FVG после", options=["Первое касание", "Заполнение наполовину", "Полное заполнение"], group=FVG_GROUP)
+int maxFvg = input.int(25, "Максимум активных FVG", minval=1, maxval=100, group=FVG_GROUP)
+
+bool showPoi = input.bool(true, "Показывать POI", group=POI_GROUP)
+int pivotBars = input.int(3, "Свечей слева и справа от разворота", minval=1, maxval=20, group=POI_GROUP)
+int maxPoi = input.int(12, "Максимум активных POI", minval=1, maxval=100, group=POI_GROUP)
+
+bool showDay = input.bool(true, "Максимум и минимум прошлого дня", group=LEVEL_GROUP)
+bool showWeek = input.bool(true, "Максимум и минимум прошлой недели", group=LEVEL_GROUP)
+
+type Zone
+    box drawing
+    bool bullish
+
+var array<Zone> gaps = array.new<Zone>()
+var array<Zone> pivots = array.new<Zone>()
+
+addZone(array<Zone> zones, int capacity, int leftBar, float top, float bottom, bool bullish, color tint, string caption, int transparency) =>
+    if array.size(zones) >= capacity
+        Zone oldest = array.shift(zones)
+        box.delete(oldest.drawing)
+    box drawing = box.new(left=leftBar, top=top, right=bar_index + 1, bottom=bottom, extend=extend.right, bgcolor=color.new(tint, transparency), border_color=color.new(tint, 35), text=caption, text_color=tint, text_size=size.tiny, text_halign=text.align_left, text_valign=text.align_center)
+    array.push(zones, Zone.new(drawing, bullish))
+
+removeInvalidZones(array<Zone> zones, bool isFvg) =>
+    int index = array.size(zones) - 1
+    while index >= 0
+        Zone zone = array.get(zones, index)
+        float top = box.get_top(zone.drawing)
+        float bottom = box.get_bottom(zone.drawing)
+        float middle = math.avg(top, bottom)
+        float farEdge = zone.bullish ? bottom : top
+        float nearEdge = zone.bullish ? top : bottom
+        float fillLevel = switch fillRule
+            "Первое касание" => nearEdge
+            "Заполнение наполовину" => middle
+            => farEdge
+        bool invalidated = if isFvg
+            zone.bullish ? low <= fillLevel : high >= fillLevel
+        else
+            zone.bullish ? close < farEdge : close > farEdge
+        if invalidated
+            box.delete(zone.drawing)
+            array.remove(zones, index)
+        index -= 1
+
+float atr = ta.atr(14)
+float minGap = minGapAtr == 0.0 ? 0.0 : atr * minGapAtr
+float demandPivot = ta.pivotlow(low, pivotBars, pivotBars)
+float supplyPivot = ta.pivothigh(high, pivotBars, pivotBars)
+float pivotBodyLow = math.min(open[pivotBars], close[pivotBars])
+float pivotBodyHigh = math.max(open[pivotBars], close[pivotBars])
+
+if barstate.isconfirmed
+    if showFvg
+        removeInvalidZones(gaps, true)
+        // A gap appears once the third candle closes. Its own wick cannot fill it.
+        if low > high[2] and low - high[2] >= minGap
+            addZone(gaps, maxFvg, bar_index - 2, low, high[2], true, color.teal, "FVG +", 88)
+        if high < low[2] and low[2] - high >= minGap
+            addZone(gaps, maxFvg, bar_index - 2, low[2], high, false, color.orange, "FVG −", 88)
+
+    if showPoi
+        removeInvalidZones(pivots, false)
+        // Start each zone at confirmation so its historical start is actionable.
+        if not na(demandPivot) and pivotBodyLow > demandPivot
+            addZone(pivots, maxPoi, bar_index, pivotBodyLow, demandPivot, true, color.green, "Спрос", 81)
+        if not na(supplyPivot) and supplyPivot > pivotBodyHigh
+            addZone(pivots, maxPoi, bar_index, supplyPivot, pivotBodyHigh, false, color.fuchsia, "Предложение", 81)
+
+bool dayAvailable = not timeframe.isticks and timeframe.in_seconds() <= timeframe.in_seconds("1D")
+bool weekAvailable = not timeframe.isticks and timeframe.in_seconds() <= timeframe.in_seconds("1W")
+
+float prevDayHigh = na
+float prevDayLow = na
+float prevWeekHigh = na
+float prevWeekLow = na
+if showDay and dayAvailable
+    [dayHigh, dayLow] = request.security(syminfo.tickerid, "1D", [high[1], low[1]], lookahead=barmerge.lookahead_on)
+    prevDayHigh := dayHigh
+    prevDayLow := dayLow
+if showWeek and weekAvailable
+    [weekHigh, weekLow] = request.security(syminfo.tickerid, "1W", [high[1], low[1]], lookahead=barmerge.lookahead_on)
+    prevWeekHigh := weekHigh
+    prevWeekLow := weekLow
+
+plot(prevDayHigh, title="PDH · максимум прошлого дня", color=color.rgb(53, 148, 239), style=plot.style_stepline)
+plot(prevDayLow, title="PDL · минимум прошлого дня", color=color.rgb(53, 148, 239), style=plot.style_stepline)
+plot(prevWeekHigh, title="PWH · максимум прошлой недели", color=color.rgb(183, 122, 237), linewidth=2, style=plot.style_stepline)
+plot(prevWeekLow, title="PWL · минимум прошлой недели", color=color.rgb(183, 122, 237), linewidth=2, style=plot.style_stepline)

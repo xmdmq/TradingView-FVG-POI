@@ -1,0 +1,10 @@
+{
+  "name": "tradingview-fvg-poi",
+  "private": true,
+  "scripts": {
+    "test": "node tests/check.cjs && node tests/v3.cjs && node tests/v4.cjs && node tests/v5.cjs && node tests/v6.cjs"
+  },
+  "devDependencies": {
+    "pinets": "0.13.1"
+  }
+}
